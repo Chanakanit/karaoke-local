@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets (never commit real env or exported cookies)
+.env
+.env.*
+!.env.example
+*cookies*.txt
+cookies/
+
+# Runtime media cache & downloaded videos
+cache/
+*.mp4
+*.part
+*.ytdl
+
+# Build & test outputs
+client/dist/
+dist/
+build/
+coverage/
+
+# Logs & OS/editor artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.gemini/
