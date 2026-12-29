@@ -19,9 +19,22 @@ Designed for a single laptop connected to a TV via HDMI (Extended Display):
 
 ## Prerequisites
 
-- **Node.js** v22+
-- **yt-dlp** (latest version in `PATH`)
-- **ffmpeg** (in `PATH`)
+- **Node.js** v22+ — https://nodejs.org/
+- **`yt-dlp`** & **`ffmpeg`** *(for ad-free local MP4 caching)*:
+  - **macOS (Homebrew):**
+    ```bash
+    brew install yt-dlp ffmpeg
+    ```
+  - **Windows (Winget):**
+    ```powershell
+    winget install yt-dlp.yt-dlp Gyan.FFmpeg
+    ```
+  - **Linux (Debian/Ubuntu):**
+    ```bash
+    sudo apt update && sudo apt install -y ffmpeg && pipx install yt-dlp
+    ```
+
+> **Note:** Even without `yt-dlp` or `ffmpeg` installed, the app still runs, searches songs, and automatically falls back to YouTube IFrame playback. No `.env` setup is required to get started.
 
 ## Quick Start
 
