@@ -69,47 +69,22 @@ const ADD_COOLDOWN_MS = 800;
 interface RecommendationCategory {
   id: string;
   label: string;
-  query: string;
 }
 
 const RECOMMENDATION_CATEGORIES: readonly RecommendationCategory[] = [
-  { id: 'popular', label: 'ฮิตตลอดกาล', query: 'เพลงไทยฮิต คาราโอเกะ' },
-  { id: 'rock', label: 'ร็อกไทย', query: 'เพลงร็อกไทย ยุค 90 2000 คาราโอเกะ' },
-  { id: 'pop', label: 'ป๊อป / อินดี้', query: 'เพลงป๊อป อินดี้ ไทย คาราโอเกะ' },
-  { id: 'lukthung', label: 'ลูกทุ่ง', query: 'เพลงลูกทุ่งฮิต คาราโอเกะ' },
-  { id: 'inter', label: 'สากล', query: 'top pop hits karaoke' },
-  { id: 'random', label: 'สุ่มเพลง', query: '' },
+  { id: 'popular', label: 'ฮิตตลอดกาล' },
+  { id: 'rock', label: 'ร็อกไทย' },
+  { id: 'pop', label: 'ป๊อป / อินดี้' },
+  { id: 'lukthung', label: 'ลูกทุ่ง' },
+  { id: 'inter', label: 'สากล' },
+  { id: 'random', label: 'สุ่มเพลง' },
 ] as const;
 
-const RANDOM_KARAOKE_QUERIES: readonly string[] = [
-  'เพลงฮิต ยุค 90 คาราโอเกะ',
-  'เพลงฮิต ยุค 2000 คาราโอเกะ',
-  'เพลงร้านเหล้า คาราโอเกะ',
-  'เพลงอกหัก คาราโอเกะ',
-  'เพลงมันส์ๆ ปาร์ตี้ คาราโอเกะ',
-  'เพลงรัก ฟังสบาย คาราโอเกะ',
-  'เพลงเพื่อชีวิต คาราโอเกะ',
-  'เพลงสตริงเก่า คาราโอเกะ',
-  'เพลงดัง tiktok คาราโอเกะ',
-  'bodyslam potato big ass คาราโอเกะ',
-  'loso silly fools คาราโอเกะ',
-  'three man down tilly birds คาราโอเกะ',
-  'cocktail labanoon klear คาราโอเกะ',
-  'polycat scrubb tattoo colour คาราโอเกะ',
-  'ดา เอ็นโดรฟิน ปาล์มมี่ คาราโอเกะ',
-  'bowkylion ink waruntorn คาราโอเกะ',
-  'มนต์แคน แก่นคูน ก้อง ห้วยไร่ คาราโอเกะ',
-  'classic rock hits karaoke',
-  '90s 2000s pop karaoke',
-];
-
-function shuffleArray<T>(items: readonly T[]): T[] {
-  const arr = [...items];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
+interface CachedRecCategory {
+  provider: SearchProvider;
+  results: SearchResult[];
+  page: number;
+  hasMore: boolean;
 }
 
 export default function ControlPanel() {
@@ -168,17 +143,28 @@ export default function ControlPanel() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
 
-  // Recommended karaoke songs (shown before searching or when search is cleared)
+  // Recommended karaoke songs with Infinite Scroll pagination
   const [recCategory, setRecCategory] = useState<string>(
     RECOMMENDATION_CATEGORIES[0].id,
   );
   const [recResults, setRecResults] = useState<SearchResult[]>([]);
   const [recProvider, setRecProvider] = useState<SearchProvider | null>(null);
+  const [recPage, setRecPage] = useState(0);
+  const [recHasMore, setRecHasMore] = useState(true);
   const [loadingRecs, setLoadingRecs] = useState(true);
-  const recCacheRef = useRef<
-    Record<string, { provider: SearchProvider; results: SearchResult[] }>
-  >({});
-  const recentRandomSeedsRef = useRef<string[]>([]);
+  const [loadingMoreRecs, setLoadingMoreRecs] = useState(false);
+  const recCacheRef = useRef<Record<string, CachedRecCategory>>({});
+  const recScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+  const recLoadingRef = useRef(false);
+  const recAbortRef = useRef<AbortController | null>(null);
+  const recReqSeqRef = useRef(0);
+
+  // Up Next related karaoke cards (shown in Queue panel when queue is empty)
+  const [lastPlayedSong, setLastPlayedSong] = useState<QueueItem | null>(null);
+  const [relatedSongs, setRelatedSongs] = useState<SearchResult[]>([]);
+  const [loadingRelated, setLoadingRelated] = useState(false);
+  const relatedCacheRef = useRef<Record<string, SearchResult[]>>({});
 
   // Local UI feedback
   const [cooldownMap, setCooldownMap] = useState<Record<string, boolean>>({});
@@ -334,63 +320,192 @@ export default function ControlPanel() {
     };
   }, [query]);
 
-  // Fetch recommended karaoke songs for the active category (cached client-side + server LRU; random rolls fresh)
-  const loadRecommendations = useCallback(async (categoryId: string) => {
-    const isRandom = categoryId === 'random';
-    const cat =
-      RECOMMENDATION_CATEGORIES.find((c) => c.id === categoryId) ??
-      RECOMMENDATION_CATEGORIES[0];
+  // Fetch paginated recommendations (initial load OR append for Infinite Scroll) with stale-request cancellation
+  const fetchRecommendationsPage = useCallback(
+    async (categoryId: string, page: number, append: boolean) => {
+      if (recLoadingRef.current && append) return;
 
-    if (!isRandom) {
-      const cached = recCacheRef.current[cat.id];
-      if (cached) {
-        setRecResults(cached.results);
-        setRecProvider(cached.provider);
-        setLoadingRecs(false);
-        return;
+      const isRandom = categoryId === 'random';
+      if (!append) {
+        recAbortRef.current?.abort();
+        recReqSeqRef.current += 1;
       }
-    }
+      const reqSeq = recReqSeqRef.current;
 
-    let queryText = cat.query;
-    if (isRandom) {
-      const recent = recentRandomSeedsRef.current;
-      const pool = RANDOM_KARAOKE_QUERIES.filter((q) => !recent.includes(q));
-      const candidates = pool.length > 0 ? pool : RANDOM_KARAOKE_QUERIES;
-      queryText = candidates[Math.floor(Math.random() * candidates.length)];
-      recentRandomSeedsRef.current = [...recent.slice(-4), queryText];
-    }
-
-    setLoadingRecs(true);
-    try {
-      const res = await fetch(
-        `/api/search?q=${encodeURIComponent(queryText)}&karaoke=0`,
-      );
-      if (res.ok) {
-        const data = (await res.json()) as {
-          provider: SearchProvider;
-          results: SearchResult[];
-        };
-        const rawList = Array.isArray(data.results) ? data.results : [];
-        const list = isRandom ? shuffleArray(rawList) : rawList;
-        setRecResults(list);
-        setRecProvider(data.provider);
-        if (!isRandom && list.length > 0 && data.provider !== 'cache') {
-          recCacheRef.current[cat.id] = {
-            provider: data.provider,
-            results: list,
-          };
+      if (!append && !isRandom) {
+        const cached = recCacheRef.current[categoryId];
+        if (cached) {
+          setRecResults(cached.results);
+          setRecProvider(cached.provider);
+          setRecPage(cached.page);
+          setRecHasMore(cached.hasMore);
+          setLoadingRecs(false);
+          setLoadingMoreRecs(false);
+          recLoadingRef.current = false;
+          return;
         }
       }
-    } catch {
-      setRecResults([]);
-    } finally {
-      setLoadingRecs(false);
-    }
-  }, []);
+
+      const controller = new AbortController();
+      recAbortRef.current = controller;
+      recLoadingRef.current = true;
+      if (append) setLoadingMoreRecs(true);
+      else setLoadingRecs(true);
+
+      try {
+        const res = await fetch(
+          `/api/recommendations?category=${encodeURIComponent(categoryId)}&page=${page}`,
+          { signal: controller.signal },
+        );
+        if (reqSeq !== recReqSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as {
+            provider: SearchProvider;
+            results: SearchResult[];
+            page: number;
+            hasMore: boolean;
+          };
+          if (reqSeq !== recReqSeqRef.current || controller.signal.aborted) {
+            return;
+          }
+          const incoming = Array.isArray(data.results) ? data.results : [];
+          const hasMore = Boolean(data.hasMore) && incoming.length > 0;
+          setRecProvider(data.provider);
+          setRecPage(data.page);
+          setRecHasMore(hasMore);
+
+          setRecResults((prev) => {
+            const base = append ? prev : [];
+            const seen = new Set(base.map((item) => item.videoId));
+            const merged = [...base];
+            for (const item of incoming) {
+              if (!seen.has(item.videoId)) {
+                seen.add(item.videoId);
+                merged.push(item);
+              }
+            }
+            if (!isRandom && merged.length > 0 && data.provider !== 'cache') {
+              recCacheRef.current[categoryId] = {
+                provider: data.provider,
+                results: merged,
+                page: data.page,
+                hasMore,
+              };
+            }
+            return merged;
+          });
+        }
+      } catch {
+        if (reqSeq === recReqSeqRef.current && !controller.signal.aborted && !append) {
+          setRecResults([]);
+          setRecHasMore(false);
+        }
+      } finally {
+        if (reqSeq === recReqSeqRef.current) {
+          recLoadingRef.current = false;
+          setLoadingRecs(false);
+          setLoadingMoreRecs(false);
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
-    void loadRecommendations(recCategory);
-  }, [recCategory, loadRecommendations]);
+    void fetchRecommendationsPage(recCategory, 0, false);
+  }, [recCategory, fetchRecommendationsPage]);
+
+  // Infinite Scroll observer for Recommended Songs grid
+  useEffect(() => {
+    if (hasSearched || activeTab !== 'search' || !recHasMore || loadingRecs) {
+      return;
+    }
+    const sentinel = loadMoreSentinelRef.current;
+    const root = recScrollContainerRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (
+          entries[0]?.isIntersecting &&
+          !recLoadingRef.current &&
+          recHasMore
+        ) {
+          void fetchRecommendationsPage(recCategory, recPage + 1, true);
+        }
+      },
+      { root, rootMargin: '220px' },
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    hasSearched,
+    activeTab,
+    recCategory,
+    recPage,
+    recHasMore,
+    loadingRecs,
+    fetchRecommendationsPage,
+  ]);
+
+  // Remember the last played song so Up Next cards stay available even after playback finishes
+  useEffect(() => {
+    if (state.currentSong) {
+      setLastPlayedSong(state.currentSong);
+    }
+  }, [state.currentSong]);
+
+  const relatedSeedSong = state.currentSong ?? lastPlayedSong;
+
+  // Fetch YouTube-style Up Next related karaoke songs whenever queue is empty
+  useEffect(() => {
+    if (state.queue.length > 0 || !relatedSeedSong) return;
+
+    const vid = relatedSeedSong.videoId;
+    const cached = relatedCacheRef.current[vid];
+    if (cached) {
+      setRelatedSongs(cached);
+      setLoadingRelated(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingRelated(true);
+    void (async () => {
+      try {
+        const params = new URLSearchParams({
+          videoId: vid,
+          title: relatedSeedSong.title,
+          author: relatedSeedSong.author,
+        });
+        const res = await fetch(`/api/related?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { results?: SearchResult[] };
+          const list = Array.isArray(data.results) ? data.results : [];
+          relatedCacheRef.current[vid] = list;
+          setRelatedSongs(list);
+        }
+      } catch {
+        // aborted or offline
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingRelated(false);
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [
+    state.queue.length,
+    relatedSeedSong?.videoId,
+    relatedSeedSong?.title,
+    relatedSeedSong?.author,
+  ]);
 
   // Search execution
   const runSearch = useCallback(
@@ -1030,8 +1145,11 @@ export default function ControlPanel() {
                   </div>
                 </div>
 
-                {/* Hairline Divider Results / Recommendations */}
-                <div className="min-h-0 flex-1 overflow-y-auto">
+                {/* Results / 2-Column Big-Image Recommendations with Infinite Scroll */}
+                <div
+                  ref={recScrollContainerRef}
+                  className="min-h-0 flex-1 overflow-y-auto"
+                >
                   {hasSearched ? (
                     searching ? (
                       <div className="flex h-48 items-center justify-center gap-2 text-sm text-[#6E6C66]">
@@ -1066,28 +1184,28 @@ export default function ControlPanel() {
                           return (
                             <div
                               key={song.videoId}
-                              className="group flex items-center gap-3.5 px-5 py-3 transition-colors hover:bg-[#FAFAF8]"
+                              className="group flex items-center gap-4 px-5 py-3 transition-colors hover:bg-[#FAFAF8]"
                             >
-                              <div className="relative h-[54px] w-24 shrink-0 overflow-hidden rounded-md bg-[#EFEFEA]">
+                              <div className="relative aspect-video w-36 shrink-0 overflow-hidden rounded-lg bg-[#EFEFEA]">
                                 <img
                                   src={song.thumbnail}
                                   alt={song.title}
                                   loading="lazy"
                                   className="h-full w-full object-cover"
                                 />
-                                <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none text-white">
+                                <span className="absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none text-white">
                                   {song.duration}
                                 </span>
                               </div>
 
                               <div className="min-w-0 flex-1">
                                 <p
-                                  className="line-clamp-2 text-[13.5px] font-medium leading-snug text-[#141413]"
+                                  className="line-clamp-2 text-sm font-medium leading-snug text-[#141413]"
                                   title={song.title}
                                 >
                                   {song.title}
                                 </p>
-                                <p className="mt-0.5 truncate text-xs text-[#6E6C66]">
+                                <p className="mt-1 truncate text-xs text-[#6E6C66]">
                                   {song.author}
                                 </p>
                               </div>
@@ -1139,8 +1257,16 @@ export default function ControlPanel() {
                                 key={cat.id}
                                 type="button"
                                 onClick={() => {
+                                  recScrollContainerRef.current?.scrollTo({
+                                    top: 0,
+                                    behavior: 'smooth',
+                                  });
                                   if (isRandomCat && active) {
-                                    void loadRecommendations('random');
+                                    void fetchRecommendationsPage(
+                                      'random',
+                                      0,
+                                      false,
+                                    );
                                   } else {
                                     setRecCategory(cat.id);
                                   }
@@ -1174,20 +1300,16 @@ export default function ControlPanel() {
                       </div>
 
                       {loadingRecs ? (
-                        <div className="divide-y divide-[#EFEFEA]">
+                        <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
                           {Array.from({ length: 6 }).map((_, idx) => (
                             <div
                               key={idx}
-                              className="flex items-center gap-3.5 px-5 py-3"
+                              className="overflow-hidden rounded-xl border border-[#EFEFEA] bg-white"
                             >
-                              <div className="h-[54px] w-24 shrink-0 animate-pulse rounded-md bg-[#F2F2EE]" />
-                              <div className="flex-1 space-y-2">
-                                <div className="h-3.5 w-3/4 animate-pulse rounded bg-[#F2F2EE]" />
-                                <div className="h-3 w-1/3 animate-pulse rounded bg-[#F5F5F2]" />
-                              </div>
-                              <div className="flex gap-1.5">
-                                <div className="h-7 w-16 animate-pulse rounded-md bg-[#F2F2EE]" />
-                                <div className="h-7 w-16 animate-pulse rounded-md bg-[#F2F2EE]" />
+                              <div className="aspect-video w-full animate-pulse bg-[#F2F2EE]" />
+                              <div className="space-y-2 p-3">
+                                <div className="h-4 w-4/5 animate-pulse rounded bg-[#F2F2EE]" />
+                                <div className="h-3 w-1/2 animate-pulse rounded bg-[#F5F5F2]" />
                               </div>
                             </div>
                           ))}
@@ -1202,69 +1324,106 @@ export default function ControlPanel() {
                           </p>
                         </div>
                       ) : (
-                        <div className="divide-y divide-[#EFEFEA]">
-                          {recResults.map((song) => {
-                            const cooling = Boolean(cooldownMap[song.videoId]);
-                            return (
-                              <div
-                                key={song.videoId}
-                                className="group flex items-center gap-3.5 px-5 py-3 transition-colors hover:bg-[#FAFAF8]"
-                              >
-                                <div className="relative h-[54px] w-24 shrink-0 overflow-hidden rounded-md bg-[#EFEFEA]">
-                                  <img
-                                    src={song.thumbnail}
-                                    alt={song.title}
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                  <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none text-white">
-                                    {song.duration}
-                                  </span>
-                                </div>
-
-                                <div className="min-w-0 flex-1">
-                                  <p
-                                    className="line-clamp-2 text-[13.5px] font-medium leading-snug text-[#141413]"
-                                    title={song.title}
-                                  >
-                                    {song.title}
-                                  </p>
-                                  <p className="mt-0.5 truncate text-xs text-[#6E6C66]">
-                                    {song.author}
-                                  </p>
-                                </div>
-
-                                <div className="flex shrink-0 items-center gap-1.5">
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    disabled={cooling}
-                                    onClick={() => handleAddSong(song, true)}
-                                    title="แทรกเป็นคิวถัดไปทันที"
-                                  >
-                                    <Zap className="h-3 w-3 text-[#FA4616]" />
-                                    <span className="hidden sm:inline">
-                                      แทรกคิว
+                        <div className="p-5">
+                          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                            {recResults.map((song) => {
+                              const cooling = Boolean(cooldownMap[song.videoId]);
+                              return (
+                                <article
+                                  key={song.videoId}
+                                  className="group flex flex-col overflow-hidden rounded-xl border border-[#E6E5E0] bg-white transition-all hover:border-[#D4D3CC] hover:shadow-[0_6px_20px_rgba(0,0,0,0.05)]"
+                                >
+                                  <div className="relative aspect-video w-full overflow-hidden bg-[#EFEFEA]">
+                                    <img
+                                      src={song.thumbnail}
+                                      alt={song.title}
+                                      loading="lazy"
+                                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                    />
+                                    <span className="absolute bottom-2 right-2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums leading-none text-white">
+                                      {song.duration}
                                     </span>
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant={cooling ? 'secondary' : 'default'}
-                                    disabled={cooling}
-                                    onClick={() => handleAddSong(song, false)}
-                                    title="ต่อท้ายคิว"
-                                  >
-                                    {cooling ? (
-                                      <Check className="h-3.5 w-3.5 text-[#16A34A]" />
-                                    ) : (
-                                      <Plus className="h-3.5 w-3.5" />
-                                    )}
-                                    <span>{cooling ? 'เพิ่มแล้ว' : 'ต่อคิว'}</span>
-                                  </Button>
-                                </div>
+                                  </div>
+
+                                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
+                                    <div className="min-w-0">
+                                      <p
+                                        className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-[#141413]"
+                                        title={song.title}
+                                      >
+                                        {song.title}
+                                      </p>
+                                      <p className="mt-0.5 truncate text-xs text-[#6E6C66]">
+                                        {song.author}
+                                      </p>
+                                    </div>
+
+                                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        disabled={cooling}
+                                        onClick={() => handleAddSong(song, true)}
+                                        title="แทรกเป็นคิวถัดไปทันที"
+                                      >
+                                        <Zap className="h-3 w-3 text-[#FA4616]" />
+                                        <span>แทรกคิว</span>
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant={cooling ? 'secondary' : 'default'}
+                                        disabled={cooling}
+                                        onClick={() =>
+                                          handleAddSong(song, false)
+                                        }
+                                        title="ต่อท้ายคิว"
+                                      >
+                                        {cooling ? (
+                                          <Check className="h-3.5 w-3.5 text-[#16A34A]" />
+                                        ) : (
+                                          <Plus className="h-3.5 w-3.5" />
+                                        )}
+                                        <span>
+                                          {cooling ? 'เพิ่มแล้ว' : 'ต่อคิว'}
+                                        </span>
+                                      </Button>
+                                    </div>
+                                  </div>
+                                </article>
+                              );
+                            })}
+                          </div>
+
+                          {/* Infinite Scroll Sentinel */}
+                          <div
+                            ref={loadMoreSentinelRef}
+                            className="flex items-center justify-center py-5"
+                          >
+                            {loadingMoreRecs ? (
+                              <div className="flex items-center gap-2 text-xs text-[#6E6C66]">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FA4616]" />
+                                <span>กำลังโหลดเพลงเพิ่ม...</span>
                               </div>
-                            );
-                          })}
+                            ) : recHasMore ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  void fetchRecommendationsPage(
+                                    recCategory,
+                                    recPage + 1,
+                                    true,
+                                  )
+                                }
+                              >
+                                โหลดเพลงเพิ่ม
+                              </Button>
+                            ) : (
+                              <span className="text-[11px] text-[#9A9891]">
+                                แสดงครบแล้ว ({recResults.length} เพลง)
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1422,9 +1581,12 @@ export default function ControlPanel() {
                   {state.currentSong && currentStatusMeta && (
                     <div className="flex items-center gap-2">
                       <span className="rounded bg-[#F2F2EE] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#6E6C66]">
-                        {state.currentSong.playbackMode === 'iframe'
-                          ? 'IFrame'
-                          : 'MP4'}
+                        {state.currentSong.status === 'downloading' &&
+                        telemetry.mode === 'iframe'
+                          ? 'IFrame → MP4'
+                          : state.currentSong.playbackMode === 'iframe'
+                            ? 'IFrame'
+                            : 'MP4'}
                       </span>
                       <Badge className={currentStatusMeta.badgeClass}>
                         <span
@@ -1632,14 +1794,78 @@ export default function ControlPanel() {
 
               <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-[#E6E5E0] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                 {state.queue.length === 0 ? (
-                  <div className="flex h-full min-h-[140px] flex-col items-center justify-center px-6 text-center">
-                    <p className="text-xs font-medium text-[#6E6C66]">
-                      คิวว่างอยู่
-                    </p>
-                    <p className="mt-1 text-[11px] text-[#9A9891]">
-                      ระบบ Pre-fetch เพลงปัจจุบัน + 2 คิวถัดไปอัตโนมัติ
-                    </p>
-                  </div>
+                  relatedSeedSong && (loadingRelated || relatedSongs.length > 0) ? (
+                    <div className="p-3">
+                      <div className="mb-2.5 flex items-center justify-between gap-2 px-0.5">
+                        <p className="text-[11px] font-semibold tracking-[0.04em] text-[#141413]">
+                          แนะนำเพลงถัดไป (Up Next)
+                        </p>
+                      </div>
+
+                      {loadingRelated ? (
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {Array.from({ length: 4 }).map((_, idx) => (
+                            <div key={idx} className="space-y-1.5">
+                              <div className="aspect-video w-full animate-pulse rounded-lg bg-[#F2F2EE]" />
+                              <div className="h-3 w-4/5 animate-pulse rounded bg-[#F2F2EE]" />
+                              <div className="h-2.5 w-1/2 animate-pulse rounded bg-[#F5F5F2]" />
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {relatedSongs.slice(0, 6).map((song) => {
+                            const cooling = Boolean(cooldownMap[song.videoId]);
+                            return (
+                              <button
+                                key={song.videoId}
+                                type="button"
+                                disabled={cooling}
+                                onClick={() => handleAddSong(song, false)}
+                                title={`เพิ่มเข้าคิว: ${song.title}`}
+                                className="group flex flex-col overflow-hidden rounded-lg border border-[#EFEFEA] bg-[#FAFAF8] text-left transition-all hover:border-[#D4D3CC] hover:bg-white hover:shadow-[0_2px_8px_rgba(0,0,0,0.05)] disabled:opacity-50 cursor-pointer"
+                              >
+                                <div className="relative aspect-video w-full overflow-hidden bg-[#EFEFEA]">
+                                  <img
+                                    src={song.thumbnail}
+                                    alt={song.title}
+                                    loading="lazy"
+                                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                  />
+                                  <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none text-white">
+                                    {song.duration}
+                                  </span>
+                                  <span className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/25">
+                                    <span className="inline-flex translate-y-1 items-center gap-1 rounded-full bg-[#141413]/90 px-2.5 py-1 text-[10px] font-medium text-white opacity-0 shadow-sm transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                                      <Plus className="h-3 w-3" />
+                                      <span>{state.currentSong ? 'ต่อคิว' : 'ร้องเลย'}</span>
+                                    </span>
+                                  </span>
+                                </div>
+                                <div className="flex flex-1 flex-col justify-between p-2">
+                                  <p className="line-clamp-2 text-[11.5px] font-medium leading-snug text-[#141413]">
+                                    {song.title}
+                                  </p>
+                                  <p className="mt-1 truncate text-[10.5px] text-[#6E6C66]">
+                                    {song.author}
+                                  </p>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex h-full min-h-[140px] flex-col items-center justify-center px-6 text-center">
+                      <p className="text-xs font-medium text-[#6E6C66]">
+                        คิวว่างอยู่
+                      </p>
+                      <p className="mt-1 text-[11px] text-[#9A9891]">
+                        ระบบ Pre-fetch เพลงปัจจุบัน + 2 คิวถัดไปอัตโนมัติ
+                      </p>
+                    </div>
+                  )
                 ) : (
                   <div className="divide-y divide-[#EFEFEA]">
                     {state.queue.map((item, idx) => {

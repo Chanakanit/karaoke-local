@@ -3,18 +3,22 @@
 A dual-window, ad-free localhost karaoke deck built with **Node.js + TypeScript + Express + Socket.io** and **Vite + React + Tailwind CSS + shadcn/ui**.
 
 Designed for a single laptop connected to a TV via HDMI (Extended Display):
-- **Control Panel (`/`)** on the laptop screen — search songs, browse recommendations & offline cached library, manage the queue, and control playback.
-- **TV Player (`/tv`)** on the TV screen — fullscreen video playback with a non-intrusive top-right "Up Next" HUD (never covers bottom karaoke lyrics).
+- **Control Panel (`/`)** on the laptop screen — search songs, browse infinite-scroll category recommendations & offline cached library, pick YouTube-style Up Next cards when the queue is empty, manage the queue, and control playback.
+- **TV Player (`/tv`)** on the TV screen — fullscreen video playback with a non-intrusive top-right "Up Next" HUD (never covers bottom karaoke lyrics) and a clickable 3×2 Up Next end-screen when the queue finishes.
 
 ## Key Features
 
-- **Ad-Free Tier-1 Playback:** Pre-fetches the current song + next 2 queued tracks to local `.mp4` via `yt-dlp` + `ffmpeg` (concurrency = 2, byte-range seeking supported).
+- **Smart Instant Playback (`IFrame → Local MP4`):** Starts uncached tracks immediately via YouTube IFrame with zero wait while `yt-dlp` downloads in the background, then pre-buffers and atomically hands off to ad-free Local MP4 at the live timestamp (and waits safely for MP4 if a track disables YouTube embed).
+- **Ad-Free Tier-1 Pre-fetch:** Pre-fetches the current song + next 2 queued tracks to local `.mp4` via `yt-dlp` + `ffmpeg` (concurrency = 2, byte-range seeking supported).
+- **Infinite-Scroll Recommendations & YouTube-Style Up Next:**
+  - Browse 2-column visual recommendation cards across 6 moods/genres (including endless Random shuffle) with automatic infinite scroll (`/api/recommendations`).
+  - When the upcoming queue is empty, automatically suggests 6 related karaoke cards in the Control Panel and on the `/tv` end-screen (`/api/related` via YouTube `watch_next_feed` + failover).
 - **Multi-Tier Failover:**
   - **Search:** Direct YouTube URL → `youtubei.js` → `yt-search` → `yt-dlp` → Offline Cache (+ 30-min LRU cache & autocomplete).
   - **Playback:** Local MP4 → optional `--cookies-from-browser` retry on bot/403 → YouTube IFrame fallback (`YT.Player`) → 3-second auto-skip on playback error.
   - **Circuit Breaker:** Automatically switches to IFrame fallback for 5 minutes after 3 consecutive `yt-dlp` failures (with manual Reset Circuit control).
 - **Strict Dual-Engine Isolation:** `<video>` and `YT.Player` never play simultaneously.
-- **Offline Library:** Replay previously cached songs in 1 click even without internet.
+- **Smart Cache Management & Offline Library:** Replay cached songs in 1 click, delete individual cached tracks, cap session disk usage via LRU eviction (`1000 MB` default), and automatically wipe `cache/` on server exit so files never pile up (`CLEAR_CACHE_ON_EXIT=true`).
 - **Local-First Security:** Binds strictly to `127.0.0.1`, DNS rebinding & cross-origin guards, strict 11-char `videoId` validation, `spawn(..., { shell: false })` only, symlink rejection, and LRU cache disk-budget eviction.
 
 ## Prerequisites
@@ -73,7 +77,7 @@ Vite dev server runs at `http://127.0.0.1:5173/` and proxies `/api`, `/media`, a
 ## Keyboard Shortcuts
 
 - **Control Panel (`/`):** `/` Focus search · `Space` Play/Pause · `Shift+N` Skip · `↑` / `↓` Volume ±5%
-- **TV Player (`/tv`):** `F` Toggle Fullscreen
+- **TV Player (`/tv`):** `F` Toggle Fullscreen (works on both English & Thai keyboard layouts) · Double-click video to toggle Fullscreen
 
 ## Scripts
 

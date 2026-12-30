@@ -120,4 +120,90 @@ describe('SearchService 4-tier failover chain', () => {
     const suggestions = await service.suggest('bodyslam');
     expect(suggestions).toEqual([]);
   });
+
+  it('fetches related Up Next karaoke songs, prioritizes karaoke tracks over compilations, and falls back to search', async () => {
+    const relFn = vi.fn().mockResolvedValue([
+      {
+        videoId: 'aaaaaaaaaaa',
+        title: 'รวมเพลงฮิต ฟังยาว 1 ชั่วโมง',
+        author: 'Compilation',
+        duration: '1:02:00',
+        thumbnail: 'https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg',
+      },
+      {
+        videoId: 'bbbbbbbbbbb',
+        title: 'คาราโอเกะ ยาพิษ - bodyslam',
+        author: 'GMM Karaoke',
+        duration: '4:30',
+        thumbnail: 'https://i.ytimg.com/vi/bbbbbbbbbbb/hqdefault.jpg',
+      },
+      {
+        videoId: 'kf48uepx-74', // same as seed -> must be filtered out
+        title: 'Same song',
+        author: 'GMM Karaoke',
+        duration: '4:00',
+        thumbnail: 'https://i.ytimg.com/vi/kf48uepx-74/hqdefault.jpg',
+      },
+    ]);
+
+    const service = new SearchService({
+      providers: { getRelatedYoutubei: relFn },
+    });
+
+    const res = await service.getRelated('kf48uepx-74');
+    expect(res.provider).toBe('youtubei');
+    expect(res.results.map((r) => r.videoId)).toEqual([
+      'bbbbbbbbbbb',
+      'aaaaaaaaaaa',
+    ]);
+
+    // Cached on second call
+    await service.getRelated('kf48uepx-74');
+    expect(relFn).toHaveBeenCalledTimes(1);
+
+    // Fallback to search when watch_next_feed fails
+    const fallbackSearch = vi
+      .fn()
+      .mockResolvedValue([sampleSong('ccccccccccc', 'Fallback Karaoke')]);
+    const fallbackService = new SearchService({
+      providers: {
+        getRelatedYoutubei: vi.fn().mockRejectedValue(new Error('feed failed')),
+        searchYoutubei: fallbackSearch,
+      },
+    });
+
+    const fb = await fallbackService.getRelated('ddddddddddd', {
+      title: 'เรือเล็กควรออกจากฝั่ง',
+      author: 'bodyslam',
+    });
+    expect(fb.provider).toBe('youtubei');
+    expect(fb.results[0].videoId).toBe('ccccccccccc');
+  });
+
+  it('paginates recommendations by category and supports infinite random pages', async () => {
+    const t1 = vi
+      .fn()
+      .mockResolvedValue([sampleSong('eeeeeeeeeee', 'คาราโอเกะ เพลงฮิต')]);
+    const service = new SearchService({
+      providers: { searchYoutubei: t1 },
+    });
+
+    const p0 = await service.getRecommendations('rock', 0);
+    expect(p0.category).toBe('rock');
+    expect(p0.page).toBe(0);
+    expect(p0.hasMore).toBe(true);
+    expect(p0.results).toHaveLength(1);
+
+    const pastEnd = await service.getRecommendations('rock', 99);
+    expect(pastEnd.page).toBe(0); // out-of-range clamped to 0 safely
+
+    const p5 = await service.getRecommendations('rock', 5);
+    expect(p5.hasMore).toBe(false);
+    expect(p5.results).toEqual([]);
+
+    const rnd = await service.getRecommendations('random', 10);
+    expect(rnd.category).toBe('random');
+    expect(rnd.hasMore).toBe(true);
+    expect(rnd.results).toHaveLength(1);
+  });
 });

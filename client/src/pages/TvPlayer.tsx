@@ -14,6 +14,7 @@ import type {
   PlaybackMode,
   PlayerCommand,
   QueueItem,
+  SearchResult,
   StateSyncPayload,
 } from '@/types';
 
@@ -57,6 +58,15 @@ export default function TvPlayer() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     Boolean(getFullscreenElement()),
   );
+  const [lastPlayedSong, setLastPlayedSong] = useState<QueueItem | null>(null);
+  const [upNextCards, setUpNextCards] = useState<SearchResult[]>([]);
+  const [dismissedUpNext, setDismissedUpNext] = useState(false);
+  const [instantIframeFailedUid, setInstantIframeFailedUid] = useState<
+    string | null
+  >(null);
+  const [switchedToast, setSwitchedToast] = useState(false);
+  const relatedCacheRef = useRef<Record<string, SearchResult[]>>({});
+  const switchedToastTimerRef = useRef<number | null>(null);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const ytHostRef = useRef<HTMLDivElement | null>(null);
@@ -84,6 +94,7 @@ export default function TvPlayer() {
     if (video) {
       try {
         video.pause();
+        video.muted = false;
         video.removeAttribute('src');
         video.load();
       } catch {
@@ -187,6 +198,52 @@ export default function TvPlayer() {
     };
   }, [socket]);
 
+  // Pre-fetch YouTube-style Up Next cards silently whenever a song plays with no upcoming queue
+  useEffect(() => {
+    const song = state.currentSong;
+    if (!song) return;
+
+    setLastPlayedSong(song);
+    setDismissedUpNext(false);
+
+    if (state.queue.length > 0) return;
+
+    const cached = relatedCacheRef.current[song.videoId];
+    if (cached) {
+      setUpNextCards(cached);
+      return;
+    }
+
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const params = new URLSearchParams({
+          videoId: song.videoId,
+          title: song.title,
+          author: song.author,
+        });
+        const res = await fetch(`/api/related?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { results?: SearchResult[] };
+          const list = Array.isArray(data.results) ? data.results : [];
+          relatedCacheRef.current[song.videoId] = list;
+          setUpNextCards(list);
+        }
+      } catch {
+        // aborted or offline
+      }
+    })();
+
+    return () => controller.abort();
+  }, [
+    state.currentSong?.videoId,
+    state.currentSong?.title,
+    state.currentSong?.author,
+    state.queue.length,
+  ]);
+
   // Top-right HUD auto-dim to opacity 0.45 after 6 seconds on every song change
   useEffect(() => {
     setHudDimmed(false);
@@ -221,7 +278,7 @@ export default function TvPlayer() {
     return () => window.clearInterval(interval);
   }, [state.currentSong?.uid, state.currentSong?.status, socket, stopAllEngines]);
 
-  // Start Local <video> Engine
+  // Start Local <video> Engine (fresh start from 0:00)
   const startLocalEngine = useCallback(
     (song: QueueItem) => {
       stopAllEngines();
@@ -231,6 +288,7 @@ export default function TvPlayer() {
       activePlaybackRef.current = { uid: song.uid, mode: 'local' };
       setActiveMode('local');
 
+      video.muted = false;
       video.src = `/media/${song.videoId}.mp4`;
       video.volume = Math.min(1, Math.max(0, volumeRef.current / 100));
       video.currentTime = 0;
@@ -240,6 +298,171 @@ export default function TvPlayer() {
     },
     [stopAllEngines],
   );
+
+  /**
+   * Smart Pre-Buffered Seamless Handoff (Instant IFrame -> Local MP4):
+   * Pre-loads & seeks hidden muted <video> to the live YT.Player timestamp,
+   * then atomically stops YT.Player and reveals unmuted <video> with zero double audio.
+   */
+  const handoffIframeToLocal = useCallback(async (song: QueueItem) => {
+    const gen = ++loadGenRef.current;
+    const video = localVideoRef.current;
+    const yt = ytPlayerRef.current;
+
+    if (!video || !yt || !ytReadyRef.current) {
+      startLocalEngine(song);
+      return;
+    }
+
+    try {
+      // 1. Pre-load hidden & muted while YT.Player keeps playing smoothly
+      video.pause();
+      video.muted = true;
+      video.preload = 'auto';
+      video.src = `/media/${song.videoId}.mp4`;
+      video.load();
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          video.removeEventListener('loadedmetadata', onMeta);
+          video.removeEventListener('error', onErr);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onMeta = () => finish();
+        const onErr = () => finish(new Error('Local pre-buffer failed'));
+        const timer = window.setTimeout(
+          () => finish(new Error('Local metadata timeout')),
+          4000,
+        );
+        if (video.readyState >= 1) {
+          finish();
+        } else {
+          video.addEventListener('loadedmetadata', onMeta, { once: true });
+          video.addEventListener('error', onErr, { once: true });
+        }
+      });
+
+      if (
+        gen !== loadGenRef.current ||
+        currentSongRef.current?.uid !== song.uid ||
+        activePlaybackRef.current?.mode !== 'iframe'
+      ) {
+        return;
+      }
+
+      // 2. Sync to live YT.Player playback position (+ slight buffer lead if actively playing)
+      let ytTime = 0;
+      let ytState = -1;
+      try {
+        ytTime = yt.getCurrentTime() || 0;
+        ytState = yt.getPlayerState();
+      } catch {
+        // ignore
+      }
+      const isPlaying = ytState === 1 || ytState === 3;
+      const maxSeek =
+        Number.isFinite(video.duration) && video.duration > 2
+          ? video.duration - 1.5
+          : Math.max(0, ytTime);
+      const targetTime = Math.min(
+        maxSeek,
+        Math.max(0, ytTime + (isPlaying ? 0.18 : 0)),
+      );
+
+      if (targetTime > 0.2) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            video.removeEventListener('seeked', done);
+            resolve();
+          };
+          const timer = window.setTimeout(done, 2500);
+          video.addEventListener('seeked', done, { once: true });
+          video.currentTime = targetTime;
+        });
+      }
+
+      // Wait briefly until buffered enough to play without stall
+      if (video.readyState < 3) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            video.removeEventListener('canplay', done);
+            resolve();
+          };
+          const timer = window.setTimeout(done, 2000);
+          video.addEventListener('canplay', done, { once: true });
+        });
+      }
+
+      if (
+        gen !== loadGenRef.current ||
+        currentSongRef.current?.uid !== song.uid ||
+        activePlaybackRef.current?.mode !== 'iframe'
+      ) {
+        return;
+      }
+
+      // Re-check live YT state right at the atomic swap moment
+      let finalState = ytState;
+      try {
+        finalState = yt.getPlayerState();
+      } catch {
+        // ignore
+      }
+      const shouldPlay = finalState === 1 || finalState === 3;
+
+      // 3. ATOMIC MUTUAL-EXCLUSION HANDOFF: silence YT.Player FIRST, then unmute & show <video>
+      try {
+        yt.stopVideo();
+      } catch {
+        // ignore
+      }
+
+      activePlaybackRef.current = { uid: song.uid, mode: 'local' };
+      setActiveMode('local');
+      video.volume = Math.min(1, Math.max(0, volumeRef.current / 100));
+      video.muted = false;
+
+      if (shouldPlay) {
+        void video.play().catch((err: unknown) => {
+          console.warn('[tv] Handoff play failed:', err);
+        });
+      }
+
+      setSwitchedToast(true);
+      if (switchedToastTimerRef.current) {
+        window.clearTimeout(switchedToastTimerRef.current);
+      }
+      switchedToastTimerRef.current = window.setTimeout(() => {
+        setSwitchedToast(false);
+      }, 3000);
+    } catch (err) {
+      // If pre-buffer fails, leave YT.Player running cleanly without interrupting the singer
+      console.warn('[tv] Pre-buffer handoff skipped, staying on IFrame:', err);
+      if (activePlaybackRef.current?.mode === 'iframe') {
+        try {
+          video.pause();
+          video.muted = false;
+          video.removeAttribute('src');
+          video.load();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [startLocalEngine]);
 
   // Start YouTube IFrame Engine (Tier 2 Fallback)
   const startIframeEngine = useCallback(
@@ -314,12 +537,25 @@ export default function TvPlayer() {
               }
             },
             onError: (ev) => {
+              const cur = currentSongRef.current;
               if (
                 activePlaybackRef.current?.mode === 'iframe' &&
                 activePlaybackRef.current?.uid
               ) {
+                const failedUid = activePlaybackRef.current.uid;
+                // SMART MODE: if MP4 is still downloading in background, DO NOT auto-skip!
+                // Wait cleanly on loading screen until yt-dlp finishes downloading Local MP4.
+                if (
+                  cur &&
+                  cur.uid === failedUid &&
+                  (cur.status === 'pending' || cur.status === 'downloading')
+                ) {
+                  stopAllEngines();
+                  setInstantIframeFailedUid(failedUid);
+                  return;
+                }
                 socket.emit('tv:error', {
-                  uid: activePlaybackRef.current.uid,
+                  uid: failedUid,
                   mode: 'iframe',
                   code: ev.data,
                 });
@@ -328,10 +564,20 @@ export default function TvPlayer() {
           },
         });
       } catch (err) {
+        const cur = currentSongRef.current;
         if (
           gen === loadGenRef.current &&
           activePlaybackRef.current?.uid === song.uid
         ) {
+          if (
+            cur &&
+            cur.uid === song.uid &&
+            (cur.status === 'pending' || cur.status === 'downloading')
+          ) {
+            stopAllEngines();
+            setInstantIframeFailedUid(song.uid);
+            return;
+          }
           socket.emit('tv:error', {
             uid: song.uid,
             mode: 'iframe',
@@ -344,7 +590,7 @@ export default function TvPlayer() {
     [socket, stopAllEngines],
   );
 
-  // Playback state machine driven by currentSong + unlocked
+  // Playback state machine driven by currentSong + unlocked (with Smart Instant IFrame -> Local MP4)
   useEffect(() => {
     const song = state.currentSong;
 
@@ -355,21 +601,50 @@ export default function TvPlayer() {
 
     if (!song) {
       loadGenRef.current += 1;
+      setInstantIframeFailedUid(null);
+      setSwitchedToast(false);
       stopAllEngines();
-      return;
-    }
-
-    if (song.status === 'pending' || song.status === 'downloading') {
-      if (activePlaybackRef.current) {
-        loadGenRef.current += 1;
-        stopAllEngines();
-      }
       return;
     }
 
     if (song.status === 'error') {
       loadGenRef.current += 1;
       stopAllEngines();
+      return;
+    }
+
+    // While MP4 is pending/downloading (and Force IFrame is OFF):
+    // Start YouTube IFrame immediately so singers don't wait 10s, unless IFrame already failed for this uid.
+    if (song.status === 'pending' || song.status === 'downloading') {
+      if (instantIframeFailedUid === song.uid) {
+        if (activePlaybackRef.current) {
+          loadGenRef.current += 1;
+          stopAllEngines();
+        }
+        return;
+      }
+
+      if (
+        activePlaybackRef.current?.uid === song.uid &&
+        activePlaybackRef.current?.mode === 'iframe'
+      ) {
+        return;
+      }
+
+      void startIframeEngine(song);
+      return;
+    }
+
+    // If yt-dlp failed (fallback_iframe) AND instant IFrame had already failed for this same uid -> report error
+    if (
+      song.status === 'fallback_iframe' &&
+      instantIframeFailedUid === song.uid
+    ) {
+      socket.emit('tv:error', {
+        uid: song.uid,
+        mode: 'iframe',
+        message: 'ไม่สามารถโหลด MP4 และ YouTube ไม่อนุญาตให้เล่นแบบฝัง',
+      });
       return;
     }
 
@@ -386,8 +661,16 @@ export default function TvPlayer() {
     }
 
     if (desiredMode === 'local') {
-      loadGenRef.current += 1;
-      startLocalEngine(song);
+      // Seamless handoff if the exact same song is currently playing in Smart Instant IFrame mode!
+      if (
+        activePlaybackRef.current?.uid === song.uid &&
+        activePlaybackRef.current?.mode === 'iframe'
+      ) {
+        void handoffIframeToLocal(song);
+      } else {
+        loadGenRef.current += 1;
+        startLocalEngine(song);
+      }
     } else {
       void startIframeEngine(song);
     }
@@ -396,9 +679,12 @@ export default function TvPlayer() {
     state.currentSong?.uid,
     state.currentSong?.status,
     state.currentSong?.playbackMode,
+    instantIframeFailedUid,
     startLocalEngine,
+    handoffIframeToLocal,
     startIframeEngine,
     stopAllEngines,
+    socket,
   ]);
 
   // Remote commands from Control Panel routed strictly to active engine
@@ -557,9 +843,13 @@ export default function TvPlayer() {
     return () => window.clearInterval(interval);
   }, [socket]);
 
-  // Cleanup YT player on unmount
+  // Cleanup YT player and timers on unmount
   useEffect(() => {
     return () => {
+      if (switchedToastTimerRef.current) {
+        window.clearTimeout(switchedToastTimerRef.current);
+        switchedToastTimerRef.current = null;
+      }
       stopAllEngines();
       try {
         ytPlayerRef.current?.destroy();
@@ -577,10 +867,17 @@ export default function TvPlayer() {
 
   const currentSong = state.currentSong;
   const nextSong = state.queue[0] ?? null;
+  // Only show full-screen loading overlay when Smart Instant IFrame couldn't play (e.g. Embed Disabled) and we're waiting for MP4
   const isLoadingSong =
     unlocked &&
     currentSong !== null &&
-    (currentSong.status === 'pending' || currentSong.status === 'downloading');
+    (currentSong.status === 'pending' || currentSong.status === 'downloading') &&
+    instantIframeFailedUid === currentSong.uid;
+  const isBackgroundDownloading =
+    unlocked &&
+    currentSong !== null &&
+    (currentSong.status === 'pending' || currentSong.status === 'downloading') &&
+    activeMode === 'iframe';
   const isErrorSong =
     unlocked && currentSong !== null && currentSong.status === 'error';
 
@@ -646,17 +943,38 @@ export default function TvPlayer() {
       {unlocked && currentSong && (
         <aside
           data-testid="tv-hud"
-          style={{ opacity: hudDimmed ? 0.45 : 1 }}
+          style={{ opacity: hudDimmed && !switchedToast ? 0.45 : 1 }}
           className="pointer-events-none fixed top-4 right-4 z-30 flex max-w-sm items-center gap-3 rounded-xl border border-black/10 bg-white/92 px-3.5 py-2.5 text-[#141413] shadow-[0_8px_24px_rgba(0,0,0,0.18)] backdrop-blur-md transition-opacity duration-700"
         >
-          <span className="h-2 w-2 shrink-0 rounded-full bg-[#FA4616]" />
+          <span
+            className={cn(
+              'h-2 w-2 shrink-0 rounded-full',
+              switchedToast
+                ? 'bg-[#16A34A]'
+                : isBackgroundDownloading
+                  ? 'bg-[#D97706] animate-pulse'
+                  : 'bg-[#FA4616]',
+            )}
+          />
           <div className="min-w-0 leading-tight">
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-[#6E6C66]">
-              <span>เพลงถัดไป</span>
-              <span>•</span>
-              <span className="font-mono font-medium text-[#141413]">
-                คิวเหลือ {state.queue.length}
-              </span>
+              {switchedToast ? (
+                <span className="font-medium text-[#15803D]">
+                  สลับเป็น Local MP4 ไร้โฆษณาแล้ว
+                </span>
+              ) : isBackgroundDownloading ? (
+                <span className="font-medium text-[#B45309]">
+                  กำลังโหลด MP4 เบื้องหลัง...
+                </span>
+              ) : (
+                <>
+                  <span>เพลงถัดไป</span>
+                  <span>•</span>
+                  <span className="font-mono font-medium text-[#141413]">
+                    คิวเหลือ {state.queue.length}
+                  </span>
+                </>
+              )}
             </div>
             <p className="mt-0.5 truncate text-xs font-semibold text-[#141413]">
               {nextSong ? nextSong.title : 'ยังไม่มีเพลงในคิวถัดไป'}
@@ -665,34 +983,114 @@ export default function TvPlayer() {
         </aside>
       )}
 
-      {/* IDLE STANDBY SCREEN — Pure White Studio */}
+      {/* IDLE / YOUTUBE-STYLE UP NEXT END SCREEN — Pure White Studio */}
       {unlocked && !currentSong && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#F7F7F5] px-6 text-center">
-          <div className="mb-4 flex items-center gap-2 text-xs font-semibold tracking-[0.08em] text-[#6E6C66] uppercase">
-            <span className="h-2 w-2 rounded-full bg-[#FA4616]" />
-            <span>Karaoke Display</span>
-          </div>
-          <h1 className="text-3xl font-semibold tracking-[-0.025em] text-[#141413]">
-            พร้อมร้องคาราโอเกะ
-          </h1>
-          <p className="mt-2 max-w-md text-sm text-[#6E6C66]">
-            เลือกเพลงจากหน้าจอควบคุมเพื่อเริ่มเล่นบนหน้าจอนี้
-          </p>
-          <div className="mt-8 flex items-center gap-2 text-xs text-[#9A9891]">
-            <span>กด</span>
-            <kbd className="rounded border border-[#E6E5E0] bg-white px-2 py-0.5 font-mono text-[#141413] shadow-[0_1px_1px_rgba(0,0,0,0.03)]">
-              F
-            </kbd>
-            <span>เพื่อสลับโหมดเต็มจอ</span>
-          </div>
-          <a
-            href="https://chanakanit.vercel.app/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="fixed bottom-5 text-[11px] text-[#9A9891] transition-colors hover:text-[#FA4616]"
-          >
-            by chanakanit.vercel.app
-          </a>
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center overflow-y-auto bg-[#F7F7F5] px-6 py-10">
+          {lastPlayedSong && !dismissedUpNext && upNextCards.length > 0 ? (
+            <div
+              data-testid="tv-upnext-grid"
+              className="w-full max-w-5xl space-y-5"
+            >
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-semibold tracking-[0.08em] text-[#6E6C66] uppercase">
+                    <span className="h-2 w-2 rounded-full bg-[#FA4616]" />
+                    <span>แนะนำเพลงถัดไป</span>
+                  </div>
+                  <h2 className="mt-1 truncate text-xl font-semibold tracking-[-0.02em] text-[#141413]">
+                    ต่อจาก &ldquo;{lastPlayedSong.title}&rdquo;
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDismissedUpNext(true)}
+                  className="text-xs text-[#6E6C66] hover:text-[#141413] cursor-pointer"
+                >
+                  กลับหน้า Standby
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+                {upNextCards.slice(0, 6).map((song) => (
+                  <button
+                    key={song.videoId}
+                    type="button"
+                    onClick={() =>
+                      socket.emit('queue:add', { song, priority: false })
+                    }
+                    className="group flex flex-col overflow-hidden rounded-xl border border-[#E6E5E0] bg-white text-left shadow-[0_2px_8px_rgba(0,0,0,0.03)] transition-all hover:-translate-y-0.5 hover:border-[#FA4616] hover:shadow-[0_10px_24px_rgba(0,0,0,0.08)] cursor-pointer"
+                  >
+                    <div className="relative aspect-video w-full overflow-hidden bg-[#EFEFEA]">
+                      <img
+                        src={song.thumbnail}
+                        alt={song.title}
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                      <span className="absolute bottom-2 right-2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums leading-none text-white">
+                        {song.duration}
+                      </span>
+                      <span className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/25">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FA4616] px-3.5 py-1.5 text-xs font-semibold text-white opacity-0 shadow-md transition-all group-hover:opacity-100">
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>ร้องเพลงนี้</span>
+                        </span>
+                      </span>
+                    </div>
+                    <div className="flex flex-1 flex-col justify-between p-3">
+                      <p className="line-clamp-2 text-sm font-semibold leading-snug text-[#141413]">
+                        {song.title}
+                      </p>
+                      <p className="mt-1.5 truncate text-xs text-[#6E6C66]">
+                        {song.author}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between pt-1 text-xs text-[#9A9891]">
+                <span>
+                  เลือกเพลงจากหน้าจอควบคุม หรือคลิกการ์ดบนหน้าจอนี้เพื่อร้องต่อทันที
+                </span>
+                <a
+                  href="https://chanakanit.vercel.app/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="transition-colors hover:text-[#FA4616]"
+                >
+                  by chanakanit.vercel.app
+                </a>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center text-center">
+              <div className="mb-4 flex items-center gap-2 text-xs font-semibold tracking-[0.08em] text-[#6E6C66] uppercase">
+                <span className="h-2 w-2 rounded-full bg-[#FA4616]" />
+                <span>Karaoke Display</span>
+              </div>
+              <h1 className="text-3xl font-semibold tracking-[-0.025em] text-[#141413]">
+                พร้อมร้องคาราโอเกะ
+              </h1>
+              <p className="mt-2 max-w-md text-sm text-[#6E6C66]">
+                เลือกเพลงจากหน้าจอควบคุมเพื่อเริ่มเล่นบนหน้าจอนี้
+              </p>
+              <div className="mt-8 flex items-center gap-2 text-xs text-[#9A9891]">
+                <span>กด</span>
+                <kbd className="rounded border border-[#E6E5E0] bg-white px-2 py-0.5 font-mono text-[#141413] shadow-[0_1px_1px_rgba(0,0,0,0.03)]">
+                  F
+                </kbd>
+                <span>เพื่อสลับโหมดเต็มจอ</span>
+              </div>
+              <a
+                href="https://chanakanit.vercel.app/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="fixed bottom-5 text-[11px] text-[#9A9891] transition-colors hover:text-[#FA4616]"
+              >
+                by chanakanit.vercel.app
+              </a>
+            </div>
+          )}
         </div>
       )}
 

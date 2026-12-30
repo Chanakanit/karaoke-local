@@ -20,9 +20,13 @@ import {
   isValidVideoId,
   sanitizeCookiesBrowser,
   sanitizeFiniteNumber,
+  stripControlChars,
 } from './utils/validation.js';
 import { CacheService } from './services/cacheService.js';
-import { SearchService } from './services/searchService.js';
+import {
+  ALLOWED_RECOMMENDATION_CATEGORIES,
+  SearchService,
+} from './services/searchService.js';
 import { DownloadService } from './services/downloadService.js';
 import { QueueStore } from './store/queueStore.js';
 
@@ -176,6 +180,58 @@ async function bootstrap() {
       res.json({
         provider: 'cache',
         results: cacheService.searchOffline(q),
+      });
+    }
+  });
+
+  app.get('/api/recommendations', async (req, res) => {
+    const rawCat =
+      typeof req.query.category === 'string'
+        ? req.query.category.trim().toLowerCase()
+        : 'popular';
+    const category = ALLOWED_RECOMMENDATION_CATEGORIES.has(rawCat)
+      ? rawCat
+      : 'popular';
+    const parsedPage = Number.parseInt(
+      typeof req.query.page === 'string' ? req.query.page : '0',
+      10,
+    );
+    const page =
+      Number.isFinite(parsedPage) && parsedPage >= 0 && parsedPage <= 50
+        ? parsedPage
+        : 0;
+    try {
+      const result = await searchService.getRecommendations(category, page);
+      res.json(result);
+    } catch (err) {
+      console.error('[api/recommendations] Error:', err);
+      res.json({
+        category,
+        page,
+        hasMore: false,
+        provider: 'cache',
+        results: cacheService.searchOffline('').slice(0, 12),
+      });
+    }
+  });
+
+  app.get('/api/related', async (req, res) => {
+    const videoId =
+      typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    if (!isValidVideoId(videoId)) {
+      res.status(400).json({ error: 'Invalid videoId' });
+      return;
+    }
+    const title = stripControlChars(req.query.title, 150);
+    const author = stripControlChars(req.query.author, 100);
+    try {
+      const result = await searchService.getRelated(videoId, { title, author });
+      res.json(result);
+    } catch (err) {
+      console.error('[api/related] Error:', err);
+      res.json({
+        provider: 'cache',
+        results: cacheService.searchOffline(author || title).slice(0, 8),
       });
     }
   });

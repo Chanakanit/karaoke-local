@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { LRUCache } from 'lru-cache';
-import { Innertube } from 'youtubei.js';
+import { Innertube, Log } from 'youtubei.js';
 import yts from 'yt-search';
+
+Log.setLevel(Log.Level.NONE);
 import type { SearchProvider, SearchResult } from '../types.js';
 import {
   appendKaraokeSuffix,
@@ -17,8 +19,75 @@ export interface SearchResponse {
   results: SearchResult[];
 }
 
+export interface RecommendationResponse extends SearchResponse {
+  category: string;
+  page: number;
+  hasMore: boolean;
+}
+
+const RECOMMENDATION_SEED_PAGES: Record<string, readonly string[]> = {
+  popular: [
+    'เพลงไทยฮิต คาราโอเกะ',
+    'เพลงไทยยอดนิยม ตลอดกาล คาราโอเกะ',
+    'เพลงดัง ร้อยล้านวิว คาราโอเกะ',
+    'เพลงร้านเหล้า คาราโอเกะ',
+    'เพลงไทย อกหัก ฮิต คาราโอเกะ',
+  ],
+  rock: [
+    'เพลงร็อกไทย ยุค 90 2000 คาราโอเกะ',
+    'bodyslam potato big ass คาราโอเกะ',
+    'loso silly fools clash คาราโอเกะ',
+    'cocktail labanoon klear คาราโอเกะ',
+    'retrospect sweet mullet ebola คาราโอเกะ',
+  ],
+  pop: [
+    'เพลงป๊อป อินดี้ ไทย คาราโอเกะ',
+    'three man down tilly birds คาราโอเกะ',
+    'polycat scrubb tattoo colour คาราโอเกะ',
+    'bowkylion ink waruntorn nont tanont คาราโอเกะ',
+    'ดา เอ็นโดรฟิน ปาล์มมี่ แสตมป์ คาราโอเกะ',
+  ],
+  lukthung: [
+    'เพลงลูกทุ่งฮิต คาราโอเกะ',
+    'มนต์แคน แก่นคูน ต่าย อรทัย คาราโอเกะ',
+    'ก้อง ห้วยไร่ ตั๊กแตน ชลดา คาราโอเกะ',
+    'เพลงลูกทุ่ง อีสาน หมอลำ คาราโอเกะ',
+    'เพลงเพื่อชีวิต ฮิต คาราโอเกะ',
+  ],
+  inter: [
+    'top pop hits karaoke',
+    'classic rock hits karaoke',
+    '90s 2000s pop hits karaoke',
+    'love songs ballad karaoke',
+    'party dance hits karaoke',
+  ],
+};
+
+const ALL_RANDOM_SEEDS: readonly string[] = Object.values(
+  RECOMMENDATION_SEED_PAGES,
+).flat();
+
+function shuffleItems<T>(items: readonly T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export const ALLOWED_RECOMMENDATION_CATEGORIES = new Set([
+  'popular',
+  'rock',
+  'pop',
+  'lukthung',
+  'inter',
+  'random',
+]);
+
 export interface SearchProviders {
   getDirectMetadata?: (videoId: string) => Promise<SearchResult | null>;
+  getRelatedYoutubei?: (videoId: string) => Promise<SearchResult[]>;
   searchYoutubei?: (query: string) => Promise<SearchResult[]>;
   searchYtSearch?: (query: string) => Promise<SearchResult[]>;
   searchYtDlp?: (query: string) => Promise<SearchResult[]>;
@@ -76,6 +145,37 @@ function formatDurationSeconds(seconds: unknown): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function parseDurationToSeconds(duration: string): number | null {
+  const parts = duration.trim().split(':').map((p) => Number(p));
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0)) {
+    return null;
+  }
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+function scoreRelatedKaraoke(item: SearchResult): number {
+  let score = 0;
+  const titleLower = item.title.toLowerCase();
+  const authorLower = item.author.toLowerCase();
+  if (/คาราโอเกะ|karaoke|instrumental|backing track/i.test(titleLower)) {
+    score += 4;
+  }
+  if (/karaoke|คาราโอเกะ/i.test(authorLower)) {
+    score += 2;
+  }
+  // Deprioritize long compilations / medleys
+  if (/รวมเพลง|nonstop|non-stop|medley|เมดเลย์|ฟังยาว/i.test(titleLower)) {
+    score -= 5;
+  }
+  const secs = parseDurationToSeconds(item.duration);
+  if (secs !== null) {
+    if (secs >= 60 && secs <= 540) score += 2;
+    else if (secs > 900) score -= 4;
+  }
+  return score;
 }
 
 function readText(val: unknown): string {
@@ -268,6 +368,241 @@ export class SearchService {
       provider: 'cache',
       results: offlineResults.slice(0, 12),
     };
+  }
+
+  /**
+   * Fetches YouTube "Up Next" / related karaoke songs based on the current or last played video.
+   * Tier 1: youtubei.js watch_next_feed (4s timeout)
+   * Tier 2+: Smart artist/title related search failover (youtubei -> yt-search -> yt-dlp -> cache)
+   */
+  async getRelated(
+    videoId: string,
+    hints?: { title?: string; author?: string },
+  ): Promise<SearchResponse> {
+    if (!isValidVideoId(videoId)) {
+      return { provider: 'cache', results: [] };
+    }
+
+    const cacheKey = `related:${videoId}`;
+    const cached = this.lru.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    // Tier 1: YouTube native watch_next_feed
+    try {
+      const fn =
+        this.providers.getRelatedYoutubei ??
+        this.defaultYoutubeiRelated.bind(this);
+      const raw = await withTimeout(
+        fn(videoId),
+        this.timeouts.tier1Ms,
+        'Related(youtubei)',
+      );
+      const filtered = raw
+        .filter((r) => isValidVideoId(r.videoId) && r.videoId !== videoId)
+        .sort((a, b) => scoreRelatedKaraoke(b) - scoreRelatedKaraoke(a))
+        .slice(0, 8);
+
+      if (filtered.length > 0) {
+        const response: SearchResponse = {
+          provider: 'youtubei',
+          results: filtered,
+        };
+        this.lru.set(cacheKey, response);
+        return response;
+      }
+    } catch (err) {
+      console.warn(
+        '[related] Tier 1 (youtubei watch_next_feed) failed:',
+        (err as Error).message,
+      );
+    }
+
+    // Tier 2 Fallback: search similar artist / cleaned title + คาราโอเกะ
+    const cleanAuthor = stripControlChars(hints?.author ?? '', 80)
+      .replace(/karaoke|คาราโอเกะ|official|channel|music|records/gi, '')
+      .trim();
+    const cleanTitle = stripControlChars(hints?.title ?? '', 120)
+      .replace(/\[[^\]]*\]|\([^)]*\)|คาราโอเกะ|karaoke|official\s*mv/gi, '')
+      .trim();
+
+    const fallbackQuery = cleanAuthor
+      ? `${cleanAuthor} คาราโอเกะ`
+      : cleanTitle
+        ? `${cleanTitle} คาราโอเกะ`
+        : 'เพลงไทยฮิต คาราโอเกะ';
+
+    const searchRes = await this.search(fallbackQuery, false);
+    const results = searchRes.results
+      .filter((r) => r.videoId !== videoId)
+      .sort((a, b) => scoreRelatedKaraoke(b) - scoreRelatedKaraoke(a))
+      .slice(0, 8);
+
+    const response: SearchResponse = {
+      provider: searchRes.provider,
+      results,
+    };
+    if (results.length > 0 && searchRes.provider !== 'cache') {
+      this.lru.set(cacheKey, response);
+    }
+    return response;
+  }
+
+  /**
+   * Paginated karaoke recommendations for Infinite Scroll across all categories + random shuffle.
+   */
+  async getRecommendations(
+    rawCategory: string,
+    rawPage = 0,
+  ): Promise<RecommendationResponse> {
+    const category = ALLOWED_RECOMMENDATION_CATEGORIES.has(rawCategory)
+      ? rawCategory
+      : 'popular';
+    const page =
+      Number.isInteger(rawPage) && rawPage >= 0 && rawPage <= 50 ? rawPage : 0;
+
+    if (category === 'random') {
+      const seed =
+        ALL_RANDOM_SEEDS[Math.floor(Math.random() * ALL_RANDOM_SEEDS.length)];
+      const searchRes = await this.search(seed, false);
+      const ranked = [...searchRes.results].sort(
+        (a, b) => scoreRelatedKaraoke(b) - scoreRelatedKaraoke(a),
+      );
+      return {
+        category: 'random',
+        page,
+        hasMore: true,
+        provider: searchRes.provider,
+        results: shuffleItems(ranked),
+      };
+    }
+
+    const pages = RECOMMENDATION_SEED_PAGES[category] ?? RECOMMENDATION_SEED_PAGES.popular;
+    if (page >= pages.length) {
+      return {
+        category,
+        page,
+        hasMore: false,
+        provider: 'cache',
+        results: [],
+      };
+    }
+
+    const searchRes = await this.search(pages[page], false);
+    const ranked = [...searchRes.results].sort(
+      (a, b) => scoreRelatedKaraoke(b) - scoreRelatedKaraoke(a),
+    );
+
+    return {
+      category,
+      page,
+      hasMore: page < pages.length - 1,
+      provider: searchRes.provider,
+      results: ranked,
+    };
+  }
+
+  private async defaultYoutubeiRelated(
+    videoId: string,
+  ): Promise<SearchResult[]> {
+    const yt = await this.getInnertube();
+    const info = await yt.getInfo(videoId);
+    const feed = Array.isArray(info?.watch_next_feed)
+      ? info.watch_next_feed
+      : [];
+
+    const seen = new Set<string>([videoId]);
+    const parsed: SearchResult[] = [];
+
+    for (const rawItem of feed) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const o = rawItem as unknown as Record<string, unknown>;
+
+      // Extract videoId from LockupView (content_id) or CompactVideo (id / video_id)
+      const candidateId =
+        (typeof o.content_id === 'string' && o.content_id) ||
+        (typeof o.video_id === 'string' && o.video_id) ||
+        (typeof o.id === 'string' && o.id) ||
+        '';
+      if (!isValidVideoId(candidateId) || seen.has(candidateId)) continue;
+      seen.add(candidateId);
+
+      // Extract title
+      const meta = o.metadata as Record<string, unknown> | undefined;
+      const title =
+        stripControlChars(readText(meta?.title) || readText(o.title), 200) ||
+        `YouTube Video (${candidateId})`;
+
+      // Extract author (LockupView nested metadata_rows OR CompactVideo author.name)
+      let author = '';
+      const authorObj = o.author as Record<string, unknown> | undefined;
+      if (authorObj && typeof authorObj.name === 'string') {
+        author = authorObj.name;
+      } else {
+        const innerMeta = meta?.metadata as Record<string, unknown> | undefined;
+        const rows = Array.isArray(innerMeta?.metadata_rows)
+          ? (innerMeta.metadata_rows as Array<Record<string, unknown>>)
+          : [];
+        const parts = Array.isArray(rows[0]?.metadata_parts)
+          ? (rows[0].metadata_parts as Array<Record<string, unknown>>)
+          : [];
+        author = readText(parts[0]?.text) || readText(o.author);
+      }
+      author = stripControlChars(author, 120) || 'YouTube';
+
+      // Extract duration (LockupView content_image.overlays[].badges[].text OR CompactVideo duration)
+      let duration = '';
+      const contentImage = o.content_image as
+        | Record<string, unknown>
+        | undefined;
+      const overlays = Array.isArray(contentImage?.overlays)
+        ? (contentImage.overlays as Array<Record<string, unknown>>)
+        : [];
+      for (const overlay of overlays) {
+        const badges = Array.isArray(overlay?.badges)
+          ? (overlay.badges as Array<Record<string, unknown>>)
+          : [];
+        for (const badge of badges) {
+          if (typeof badge?.text === 'string' && /\d+:\d+/.test(badge.text)) {
+            duration = badge.text.trim();
+            break;
+          }
+        }
+        if (duration) break;
+      }
+      if (!duration) {
+        const durObj = o.duration as Record<string, unknown> | undefined;
+        duration =
+          (durObj && typeof durObj.text === 'string' && durObj.text) ||
+          readText(o.length_text) ||
+          formatDurationSeconds(durObj?.seconds) ||
+          '--:--';
+      }
+      duration = stripControlChars(duration, 32) || '--:--';
+
+      // Extract thumbnail
+      const contentImages = Array.isArray(contentImage?.image)
+        ? (contentImage.image as Array<{ url?: string }>)
+        : [];
+      const thumbs = Array.isArray(o.thumbnails)
+        ? (o.thumbnails as Array<{ url?: string }>)
+        : [];
+      const rawThumb = contentImages[0]?.url || thumbs[0]?.url || '';
+      const thumbnail = sanitizeThumbnailUrl(rawThumb, candidateId);
+
+      parsed.push({
+        videoId: candidateId,
+        title,
+        author,
+        duration,
+        thumbnail,
+      });
+
+      if (parsed.length >= 16) break;
+    }
+
+    return parsed;
   }
 
   private async resolveDirectMetadata(videoId: string): Promise<SearchResult> {
